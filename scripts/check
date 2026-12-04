@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+# Every check a change must pass (AGENTS.md, rule 18).
+set -eu
+cd "$(dirname "$0")/.."
+export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
+export RUSTDOCFLAGS="${RUSTDOCFLAGS:--D warnings}"
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --features database-postgres,database-mysql -- -D warnings
+cargo test --locked --all-targets
+cargo test --locked --doc
+cargo doc --locked --no-deps
+if [ -n "${DATABASE_URL_PGSQL:-}" ]; then
+    cargo test --locked --features database-postgres --test servers pgsql -- --ignored --test-threads=1
+fi
+if [ -n "${DATABASE_URL_MYSQL:-}" ]; then
+    cargo test --locked --features database-mysql --test servers mysql -- --ignored --test-threads=1
+fi
+cargo publish --locked --dry-run --allow-dirty
