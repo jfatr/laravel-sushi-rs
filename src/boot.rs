@@ -1,9 +1,10 @@
 //! Registering a sushi model's connection, and building its database: PHP's `bootSushi`,
 //! `configureSushiConnection` and `migrate`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use laravel::config::database::{ConnectionConfig, Source};
@@ -11,7 +12,7 @@ use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use laravel::db::{self, AnyConnection, DatabaseManager, Values};
 use laravel::model::{KeySource, Model, ModelKey};
 
-use crate::provider::Settings;
+use crate::provider::{Settings, application};
 use crate::schema::Type;
 use crate::{Row, Value};
 
@@ -46,15 +47,20 @@ pub fn connection_name<M: Model>() -> laravel::Result<&'static str> {
 ///
 /// # Errors
 ///
-/// Fails when the model names no connection, when its rows fail to load, or when the database
-/// can't be built.
+/// Fails outside a running application, when the model names no connection, when the
+/// application or another sushi model already registered that connection, when its rows fail to
+/// load, or when the database can't be built. A failed boot registers nothing, so it can be
+/// retried.
 pub async fn boot<M: crate::Sushi>() -> laravel::Result<Storage> {
     let name = connection_name::<M>()?;
+    application()?;
     let manager = db::manager();
-    if manager.connection_names().iter().any(|known| known == name) {
-        return storage::<M>();
+    let lock = build_lock(name);
+    let _building = lock.lock().await;
+    match owner::<M>(&manager, name)? {
+        Owner::Booted => storage::<M>(),
+        Owner::Free => configure::<M>(&manager, name).await,
     }
-    configure::<M>(&manager, name).await
 }
 
 /// Registers `M`'s connection again and rebuilds its database, even if the application already
@@ -64,28 +70,126 @@ pub async fn boot<M: crate::Sushi>() -> laravel::Result<Storage> {
 ///
 /// # Errors
 ///
-/// Fails as [`boot`] does.
+/// Fails as [`boot`] does. Rows that fail to load, or a table that fails to build, keep the
+/// previous database.
 pub async fn refresh<M: crate::Sushi>() -> laravel::Result<Storage> {
     let name = connection_name::<M>()?;
-    configure::<M>(&db::manager(), name).await
+    application()?;
+    let manager = db::manager();
+    let lock = build_lock(name);
+    let _building = lock.lock().await;
+    owner::<M>(&manager, name)?;
+    configure::<M>(&manager, name).await
+}
+
+/// The lock that boots and refreshes of the connection `name` hold, so that a boot waits for a
+/// build in flight instead of finding the connection half-built.
+fn build_lock(name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    Arc::clone(
+        LOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(name.to_owned())
+            .or_default(),
+    )
+}
+
+/// Who holds the connection a sushi model names.
+#[derive(Debug)]
+enum Owner {
+    /// Nobody registered it yet.
+    Free,
+    /// Sushi registered it for this model.
+    Booted,
+}
+
+/// Whether `name` is free, or already holds `M`'s database. A connection the application
+/// registered, or another sushi model's, is an error: booting `M` on it would replace it. A
+/// connection to `M`'s cache file counts as free once the file is gone, so it's rebuilt.
+///
+/// The registered database's name tells whose it is: sushi names it after the model's key.
+fn owner<M: crate::Sushi>(manager: &DatabaseManager, name: &str) -> laravel::Result<Owner> {
+    if !manager.connection_names().iter().any(|known| known == name) {
+        return Ok(Owner::Free);
+    }
+    let settings = Settings::current()?;
+    let key = model_key::<M>(name);
+    let cache = settings
+        .directory
+        .join(cache_file_name(&settings.prefix, name, &key));
+    let Source::Sqlite(options) = manager.configuration(name)?.source else {
+        return Err(registered_by_application::<M>(name));
+    };
+    let path = options.get_filename();
+    if is_memory(&options) {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        return if file[MEMORY_PREFIX.len()..].starts_with(&format!("{key}-")) {
+            Ok(Owner::Booted)
+        } else {
+            Err(used_by_another_model::<M>(name))
+        };
+    }
+    if path == cache {
+        // A cache file deleted since, by hand or by another build, is rebuilt.
+        return Ok(if cache.exists() {
+            Owner::Booted
+        } else {
+            Owner::Free
+        });
+    }
+    let other_cache = path.parent() == Some(settings.directory.as_path())
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "sqlite")
+        && path.file_name().is_some_and(|file| {
+            file.to_string_lossy()
+                .starts_with(&format!("{}-", settings.prefix))
+        });
+    Err(if other_cache {
+        used_by_another_model::<M>(name)
+    } else {
+        registered_by_application::<M>(name)
+    })
+}
+
+fn registered_by_application<M: crate::Sushi>(name: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the connection `{name}` is already registered by the application; the sushi model `{}` needs a connection of its own",
+        M::META.name
+    ))
+}
+
+fn used_by_another_model<M: crate::Sushi>(name: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the connection `{name}` is already used by another sushi model; give `{}` a connection of its own",
+        M::META.name
+    ))
 }
 
 /// The connection of a booted `M`, PHP's `resolveConnection()`.
 ///
 /// # Errors
 ///
-/// Fails when the model names no connection, or wasn't booted.
+/// Fails outside a running application, when the model names no connection, or when it wasn't
+/// booted.
 pub fn connection<M: crate::Sushi>() -> laravel::Result<AnyConnection> {
-    db::connection(connection_name::<M>()?)
+    let name = connection_name::<M>()?;
+    application()?;
+    db::connection(name)
 }
 
 /// Where the database of a booted `M` lives.
 ///
 /// # Errors
 ///
-/// Fails when the model names no connection, or wasn't booted.
+/// Fails outside a running application, when the model names no connection, or when it wasn't
+/// booted.
 pub fn storage<M: crate::Sushi>() -> laravel::Result<Storage> {
-    let config = db::manager().configuration(connection_name::<M>()?)?;
+    let name = connection_name::<M>()?;
+    application()?;
+    let config = db::manager().configuration(name)?;
     Ok(match config.source {
         Source::Sqlite(options) if !is_memory(&options) => {
             Storage::File(options.get_filename().to_path_buf())
@@ -94,26 +198,55 @@ pub fn storage<M: crate::Sushi>() -> laravel::Result<Storage> {
     })
 }
 
-/// The cache file of `M`, PHP's `sushiCachePath()`: `<prefix>-<connection>.sqlite` in the cache
-/// directory, with the connection's name in kebab case.
+/// The cache file of `M`, PHP's `sushiCachePath()`: `<prefix>-<connection>-<hash>.sqlite` in the
+/// cache directory, with the connection's name in kebab case and a hash of its exact name, so two
+/// connections whose names differ only in case or punctuation never share a file, and two models
+/// on one connection never share one either.
 ///
 /// # Errors
 ///
-/// Fails when the model names no connection.
+/// Fails outside a running application, or when the model names no connection.
 pub fn cache_path<M: crate::Sushi>() -> laravel::Result<PathBuf> {
-    let settings = Settings::current();
-    Ok(settings
-        .directory
-        .join(cache_file_name(&settings.prefix, connection_name::<M>()?)))
+    let settings = Settings::current()?;
+    let name = connection_name::<M>()?;
+    Ok(settings.directory.join(cache_file_name(
+        &settings.prefix,
+        name,
+        &model_key::<M>(name),
+    )))
 }
+
+/// The in-memory databases sushi registers are named `sushi-memory-<model key>-<process>-<build>`,
+/// with no
+/// extension, which tells them apart from cache files and from the application's own
+/// `sqlite::memory:` connections.
+const MEMORY_PREFIX: &str = "sushi-memory-";
 
 fn is_memory(options: &SqliteConnectOptions) -> bool {
-    let filename = options.get_filename().to_string_lossy();
-    filename == ":memory:" || filename.starts_with("file:sqlx-in-memory")
+    let path = options.get_filename();
+    path.extension().is_none()
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(MEMORY_PREFIX))
 }
 
-/// `name` in kebab case, with every character a file name can't safely hold replaced.
-fn cache_file_name(prefix: &str, name: &str) -> String {
+/// The FNV-1a hash of the connection's exact name and of the model's path and table, which names
+/// the model's databases. A compiler release that spells the path differently only renames the
+/// cache file, which its rebuild invalidates anyway. It's written here rather than taken from std, whose `DefaultHasher` may change
+/// between Rust releases: a rebuild must find the same file.
+fn model_key<M: crate::Sushi>(name: &str) -> String {
+    let hash = [name, std::any::type_name::<M>(), M::META.table]
+        .join("\0")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+/// `name` in kebab case, with every character a file name can't safely hold replaced, followed by
+/// the model's key.
+fn cache_file_name(prefix: &str, name: &str, key: &str) -> String {
     let mut kebab = String::new();
     let mut previous_lower = false;
     for character in name.chars() {
@@ -133,7 +266,7 @@ fn cache_file_name(prefix: &str, name: &str) -> String {
             previous_lower = false;
         }
     }
-    format!("{prefix}-{}.sqlite", kebab.trim_end_matches('-'))
+    format!("{prefix}-{}-{key}.sqlite", kebab.trim_end_matches('-'))
 }
 
 /// PHP's `configureSushiConnection`: picks one of its three states.
@@ -145,8 +278,8 @@ async fn configure<M: crate::Sushi>(
         return in_memory::<M>(manager, name).await;
     }
 
-    let Settings { directory, prefix } = Settings::current();
-    let cache = directory.join(cache_file_name(&prefix, name));
+    let Settings { directory, prefix } = Settings::current()?;
+    let cache = directory.join(cache_file_name(&prefix, name, &model_key::<M>(name)));
     let reference = M::sushi_cache_reference_path().and_then(|path| modified(&path));
 
     // 'cache-file-found-and-up-to-date'. Like PHP's `filemtime`, a missing reference never makes
@@ -182,19 +315,87 @@ fn file_config(path: &Path) -> ConnectionConfig {
     )
 }
 
-/// Registers an in-memory database for `name` and builds it there. Its one connection must stay
-/// open, so the pool never closes it.
+/// Builds `M`'s database in memory, on the connection `name`.
+///
+/// The framework gives every pool an in-memory database of its own, so the database can't be
+/// built apart and handed over. Instead, the rows are read first, and a failure there registers
+/// nothing. Then a refresh reuses the model's registered database, and a first boot registers a
+/// new one, with a single connection that the pool never closes. The table is dropped, created and
+/// filled in one transaction: only this task joins it, and other tasks wait for the one
+/// connection, so they see the old rows or the new ones. A failure, or a dropped future, rolls
+/// back to the old rows, or puts back the connection registered before the new database.
 async fn in_memory<M: crate::Sushi>(
     manager: &DatabaseManager,
     name: &str,
 ) -> laravel::Result<Storage> {
-    let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
-    let mut config = ConnectionConfig::sqlite(options).max_connections(1);
-    config.idle_timeout = None;
-    config.max_lifetime = None;
-    manager.add_connection(name, config);
-    migrate::<M>(&manager.connection(name)?).await?;
-    Ok(Storage::Memory)
+    static DATABASES: AtomicU64 = AtomicU64::new(0);
+    let rows = M::get_rows().await?;
+
+    // `owner` already checked that a sushi database registered under `name` is `M`'s.
+    let registered = matches!(
+        manager.configuration(name).map(|config| config.source),
+        Ok(Source::Sqlite(options)) if is_memory(&options)
+    );
+    let mut registration = None;
+    if !registered {
+        registration = Some(Registration {
+            manager,
+            name,
+            previous: manager.configuration(name).ok(),
+            built: false,
+        });
+        // The name tells sushi's databases apart from the application's own `sqlite::memory:`
+        // connections; nothing is written there.
+        let options = SqliteConnectOptions::new()
+            .filename(format!(
+                "{MEMORY_PREFIX}{}-{}-{}",
+                model_key::<M>(name),
+                std::process::id(),
+                DATABASES.fetch_add(1, Ordering::Relaxed)
+            ))
+            .in_memory(true);
+        let mut config = ConnectionConfig::sqlite(options).max_connections(1);
+        config.idle_timeout = None;
+        config.max_lifetime = None;
+        manager.add_connection(name, config);
+    }
+
+    let built = async {
+        let connection = manager.connection(name)?;
+        connection
+            .transaction(async |_| {
+                // Queries through the connection join the transaction while this task runs it.
+                connection.schema().drop_if_exists(M::META.table).await?;
+                migrate_rows::<M>(&connection, &rows).await
+            })
+            .await
+    }
+    .await;
+    if let (Ok(()), Some(registration)) = (&built, registration.as_mut()) {
+        registration.built = true;
+    }
+    built.map(|()| Storage::Memory)
+}
+
+/// A database `in_memory` registered and hasn't built yet. Dropping it, when the build fails or
+/// its future is dropped, puts back the connection registered before, or unregisters the name.
+struct Registration<'a> {
+    manager: &'a DatabaseManager,
+    name: &'a str,
+    previous: Option<ConnectionConfig>,
+    built: bool,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        if self.built {
+            return;
+        }
+        match self.previous.take() {
+            Some(previous) => self.manager.add_connection(self.name, previous),
+            None => self.manager.remove_connection(self.name),
+        }
+    }
 }
 
 /// Builds the cache file at `cache`. Returns `false` when the directory isn't writable.
@@ -231,14 +432,47 @@ async fn build_cache<M: crate::Sushi>(
                 .open(&building)?
                 .set_modified(reference)?;
         }
-        std::fs::rename(&building, cache)?;
         Ok::<_, laravel::Error>(())
     }
     .await;
-    if built.is_err() {
+    // A cache that can't be published, like a directory that isn't writable, leaves the model
+    // in memory.
+    let built = built.map(|()| publish(&building, cache, reference).is_ok());
+    if !matches!(built, Ok(true)) {
         let _ = std::fs::remove_file(&building);
     }
-    built.map(|()| true)
+    built
+}
+
+/// Moves the built file at `building` over `cache`, unless a build that started from a newer
+/// reference already published it: a slower build must not replace newer rows with older ones.
+/// An exclusive lock on `<cache>.lock` makes the check and the move one step for every process.
+fn publish(building: &Path, cache: &Path, reference: Option<SystemTime>) -> std::io::Result<()> {
+    let mut lock_path = cache.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    // Another account may own the lock file: a read handle locks it as well.
+    let lock = match std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::File::open(&lock_path)?
+        }
+        opened => opened?,
+    };
+    lock.lock()?;
+    let newer =
+        reference.is_some_and(|reference| modified(cache).is_some_and(|cached| cached > reference));
+    let published = if newer {
+        std::fs::remove_file(building)
+    } else {
+        std::fs::rename(building, cache)
+    };
+    lock.unlock()?;
+    published
 }
 
 /// How sushi creates one column of the table.
@@ -307,8 +541,15 @@ fn plan<M: crate::Sushi>(rows: &[Row]) -> Vec<Column> {
 
 /// PHP's `migrate`: creates `M`'s table on `connection` and inserts its rows.
 async fn migrate<M: crate::Sushi>(connection: &AnyConnection) -> laravel::Result<()> {
-    let rows = M::get_rows().await?;
-    let columns = plan::<M>(&rows);
+    migrate_rows::<M>(connection, &M::get_rows().await?).await
+}
+
+/// Creates `M`'s table on `connection` and inserts `rows`.
+async fn migrate_rows<M: crate::Sushi>(
+    connection: &AnyConnection,
+    rows: &[Row],
+) -> laravel::Result<()> {
+    let columns = plan::<M>(rows);
     connection
         .schema()
         .create(M::META.table, |table| {
@@ -354,18 +595,73 @@ async fn migrate<M: crate::Sushi>(connection: &AnyConnection) -> laravel::Result
 
 #[cfg(test)]
 mod tests {
-    use super::cache_file_name;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use super::{cache_file_name, publish};
 
     #[test]
     fn cache_file_names_are_kebab_case() {
+        let key = "0123456789abcdef";
         assert_eq!(
-            cache_file_name("sushi", "sushi.states"),
-            "sushi-sushi-states.sqlite"
+            cache_file_name("sushi", "sushi.states", key),
+            "sushi-sushi-states-0123456789abcdef.sqlite"
         );
         assert_eq!(
-            cache_file_name("sushi", "UserRoles"),
-            "sushi-user-roles.sqlite"
+            cache_file_name("sushi", "UserRoles", key),
+            "sushi-user-roles-0123456789abcdef.sqlite"
         );
-        assert_eq!(cache_file_name("app", "a/b\\c"), "app-a-b-c.sqlite");
+        assert_eq!(
+            cache_file_name("app", "a/b\\c", key),
+            "app-a-b-c-0123456789abcdef.sqlite"
+        );
+    }
+
+    fn directory(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("laravel-sushi-rs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn file(path: &Path, contents: &str, modified: SystemTime) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_older_build_never_replaces_a_newer_cache() {
+        let directory = directory("older-build");
+        let (cache, building) = (directory.join("cache.sqlite"), directory.join("build.tmp"));
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let newer = older + Duration::from_secs(60);
+        file(&cache, "newer rows", newer);
+        file(&building, "older rows", older);
+
+        publish(&building, &cache, Some(older)).unwrap();
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "newer rows");
+        assert!(!building.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_newer_build_replaces_an_older_cache() {
+        let directory = directory("newer-build");
+        let (cache, building) = (directory.join("cache.sqlite"), directory.join("build.tmp"));
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let newer = older + Duration::from_secs(60);
+        file(&cache, "older rows", older);
+        file(&building, "newer rows", newer);
+
+        publish(&building, &cache, Some(newer)).unwrap();
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "newer rows");
+        assert!(!building.exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

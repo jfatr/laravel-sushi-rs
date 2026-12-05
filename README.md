@@ -63,7 +63,9 @@ let page = State::query().order_by(State::name).paginate(15).await?;
 
 Without the provider, boot a model yourself before its first query, with
 `laravel_sushi_rs::boot::<State>().await?`. Booting a model the application already booted does
-nothing.
+nothing, and a boot that starts while another builds the same model waits for it. A sushi model's
+connection is its own: booting fails when the application, or another sushi model, already
+registered a connection of that name.
 
 ### Relations
 
@@ -183,7 +185,9 @@ so that sushi can still create the table.
 ### Caching
 
 Sushi caches the database of a model that has `rows` in an SQLite file,
-`storage/framework/cache/sushi-<connection>.sqlite` (the connection's name in kebab case). It
+`storage/framework/cache/sushi-<connection>-<key>.sqlite` (the connection's name in kebab case,
+then a hash of its exact name and of the model, so `sushi.user_roles` and `sushi.userRoles` never
+share a file). It
 rebuilds the file when the running executable is newer than the file, which a rebuild of the
 program makes it; PHP compares with the model's source file instead. When the cache directory
 doesn't exist or isn't writable, the model uses an in-memory database.
@@ -214,6 +218,10 @@ stale cache. `storage`, `cache_path` and `connection` report where a booted mode
 | `SUSHI_CACHE_PATH` | The directory of the cache files, PHP's `sushi.cache-path` | `storage/framework/cache` |
 | `SUSHI_CACHE_PREFIX` | The first part of the files' names, PHP's `sushi.cache-prefix` | `sushi` |
 
+The `SushiServiceProvider` reads these variables. An application that boots its models without the
+provider keeps the defaults, unless it registers `SushiConfig` itself (`config.set(..)` in
+`with_config`).
+
 ### Keys
 
 A model whose rows have no key gets an auto-incrementing integer key, numbered in row order. Rows
@@ -227,10 +235,15 @@ by default); lower it if an insert hits SQLite's limit of bound variables.
 
 Booting a model registers its connection with `DatabaseManager::add_connection`, on one of:
 
-- an in-memory database, with a single connection that the pool never closes;
+- an in-memory database, with a single connection that the pool never closes. The rows are read
+  first, so rows that fail to load register nothing. The table is then dropped, created and filled
+  in one transaction: a query from another task waits for it and sees the old rows or the new ones,
+  and a failure rolls back to the old rows (the framework gives every pool an in-memory database of
+  its own, so it can't be built apart and handed over);
 - the cache file, when it's at least as new as the reference path;
 - a new cache file, built next to the cache under a name of its own and moved over it once complete,
-  with the reference path's modification time, so a concurrent boot never reads it half-built.
+  with the reference path's modification time, so a concurrent boot never reads it half-built. A
+  lock on `<cache>.lock` keeps a slower build from replacing a cache built from a newer reference.
 
 Building creates the table with the schema builder, from the model's key, the columns of the rows in
 the order they first appear, the schema's other columns, the model's `created_at` and `updated_at`
@@ -249,7 +262,7 @@ builder.
 | Caching on/off | `sushiShouldCache()`, on with `$rows` | `sushi_should_cache()`, on with `rows()` |
 | Cache invalidation | `sushiCacheReferencePath()`, the model's PHP file | `sushi_cache_reference_path()`, the running executable |
 | Cache settings | `sushi.cache-path`, `sushi.cache-prefix` | `SUSHI_CACHE_PATH`, `SUSHI_CACHE_PREFIX` (`SushiConfig`) |
-| Cache file name | `sushi-<class in kebab case>.sqlite` | `sushi-<connection in kebab case>.sqlite` |
+| Cache file name | `sushi-<class in kebab case>.sqlite` | `sushi-<connection in kebab case>-<key>.sqlite` |
 | In-memory database when the cache directory is missing or not writable | ✓ | ✓ |
 | Concurrent builds of one cache file | builds in place, ignores "table already exists" | builds apart and moves over the cache |
 | Connection | registered as `database.connections.<class>` | registered under the model's `#[model(connection)]` |

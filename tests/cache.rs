@@ -74,7 +74,8 @@ async fn caches_the_sqlite_file_when_the_cache_directory_is_available() -> larav
     assert_eq!(Foo::query().count().await?, 3);
     let file = cached_file(laravel_sushi_rs::storage::<Foo>()?);
     assert!(file.is_file());
-    assert_eq!(file.file_name().unwrap(), "sushi-sushi-foos.sqlite");
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("sushi-sushi-foos-"), "{name}");
     assert_eq!(file, laravel_sushi_rs::cache_path::<Foo>()?);
 
     // The cache file takes the modification time of the reference, the running executable.
@@ -221,7 +222,8 @@ fn with_cache_prefix() -> Application {
 #[laravel::test(app = with_cache_prefix)]
 async fn the_cache_prefix_names_the_files() -> laravel::Result<()> {
     let file = cached_file(laravel_sushi_rs::storage::<Foo>()?);
-    assert_eq!(file.file_name().unwrap(), "fixtures-sushi-foos.sqlite");
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("fixtures-sushi-foos-"), "{name}");
     Ok(())
 }
 
@@ -240,7 +242,7 @@ async fn rows_read_at_runtime_are_not_cached_by_default() -> laravel::Result<()>
 /// An application that doesn't register the provider, and boots its models itself.
 fn without_provider() -> Application {
     Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .for_testing(common::cache_directory())
         .with_env("DB_CONNECTION", "app")
         .with_env("DATABASE_URL", "sqlite::memory:")
         .create()
@@ -251,10 +253,10 @@ async fn a_model_boots_on_demand_without_the_provider() -> laravel::Result<()> {
     assert!(Foo::query().count().await.is_err());
     // The default cache directory, `storage/framework/cache`, doesn't exist in this crate.
     assert_eq!(laravel_sushi_rs::boot::<Foo>().await?, Storage::Memory);
-    assert!(
-        laravel_sushi_rs::cache_path::<Foo>()?
-            .ends_with("storage/framework/cache/sushi-sushi-foos.sqlite")
-    );
+    let file = laravel_sushi_rs::cache_path::<Foo>()?;
+    assert!(file.parent().unwrap().ends_with("storage/framework/cache"));
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("sushi-sushi-foos-"), "{name}");
     assert_eq!(Foo::query().count().await?, 3);
     Ok(())
 }

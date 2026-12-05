@@ -36,10 +36,11 @@ impl Settings {
     /// The settings of the current application: its [`SushiConfig`], or the defaults when the
     /// application didn't register the [`SushiServiceProvider`]. The directory defaults to the
     /// application's `storage/framework/cache`.
-    pub(crate) fn current() -> Self {
+    pub(crate) fn current() -> laravel::Result<Self> {
+        application()?;
         let config = laravel::config();
         let section = config.get::<SushiConfig>();
-        Self {
+        Ok(Self {
             directory: section
                 .and_then(|section| section.cache_path.clone())
                 .unwrap_or_else(|| config.app.storage_path("framework/cache")),
@@ -47,7 +48,19 @@ impl Settings {
                 || "sushi".to_owned(),
                 |section| section.cache_prefix.clone(),
             ),
-        }
+        })
+    }
+}
+
+/// Fails outside a running application, where `laravel::config()` and `db::manager()` would panic.
+pub(crate) fn application() -> laravel::Result<()> {
+    if laravel::context::Context::current().is_some() {
+        Ok(())
+    } else {
+        Err(laravel::Error::msg(
+            "sushi needs a running laravel-rust application: call it from a request, a command, a \
+             test, or `Application::scope`",
+        ))
     }
 }
 

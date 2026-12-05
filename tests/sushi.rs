@@ -260,3 +260,22 @@ async fn the_exists_rule_checks_the_sushi_table() -> laravel::Result<()> {
     assert!(invalid.validate().await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn sushi_fails_outside_an_application() {
+    let errors = [
+        laravel_sushi_rs::cache_path::<Foo>().unwrap_err(),
+        laravel_sushi_rs::boot::<Foo>().await.unwrap_err(),
+        laravel_sushi_rs::refresh::<Foo>().await.unwrap_err(),
+        laravel_sushi_rs::storage::<Foo>().unwrap_err(),
+        laravel_sushi_rs::connection::<Foo>().unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            error
+                .to_string()
+                .contains("running laravel-rust application"),
+            "{error}"
+        );
+    }
+}
