@@ -10,12 +10,12 @@ inserts them. Every query, relation, and pagination method then works on the mod
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.2", features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "0.3", features = ["database-postgres"] }
 laravel-sushi-rs = "0.1"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.2.x application. Sushi models always live in SQLite, so the crate enables
+Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.3.x application. Sushi models always live in SQLite, so the crate enables
 laravel-rust's `database-sqlite` feature itself; your regular models may stay on PostgreSQL, MySQL,
 MariaDB, or SQLite.
 
@@ -284,7 +284,7 @@ builder.
 | String keys | `$incrementing = false`, `$keyType = 'string'` | a `String`, `Uuid` or `Ulid` key |
 | Writes to a sushi model | go to its SQLite database | the same |
 
-### What laravel-rust 0.2 lacks for a full port
+### What laravel-rust 0.3 lacks for a full port
 
 - **A hook when a model's connection is first resolved** (Eloquent's `bootSushi` /
   `resolveConnection`). Without it, a sushi model can't build its database on first use; the

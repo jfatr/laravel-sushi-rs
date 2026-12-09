@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use laravel::config::database::{ConnectionConfig, Source};
-use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use laravel::db::{self, AnyConnection, DatabaseManager, Values};
+use laravel::config::database::{ConnectionConfig, Source, SqliteJournalMode, SqliteOptions};
+use laravel::db::{self, Connection, DatabaseManager, Values};
 use laravel::model::{KeySource, Model, ModelKey};
 
 use crate::provider::{Settings, application};
@@ -122,7 +121,7 @@ fn owner<M: crate::Sushi>(manager: &DatabaseManager, name: &str) -> laravel::Res
     let Source::Sqlite(options) = manager.configuration(name)?.source else {
         return Err(registered_by_application::<M>(name));
     };
-    let path = options.get_filename();
+    let path = options.filename.as_path();
     if is_memory(&options) {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         return if file[MEMORY_PREFIX.len()..].starts_with(&format!("{key}-")) {
@@ -174,7 +173,7 @@ fn used_by_another_model<M: crate::Sushi>(name: &str) -> laravel::Error {
 ///
 /// Fails outside a running application, when the model names no connection, or when it wasn't
 /// booted.
-pub fn connection<M: crate::Sushi>() -> laravel::Result<AnyConnection> {
+pub fn connection<M: crate::Sushi>() -> laravel::Result<Connection> {
     let name = connection_name::<M>()?;
     application()?;
     db::connection(name)
@@ -191,9 +190,7 @@ pub fn storage<M: crate::Sushi>() -> laravel::Result<Storage> {
     application()?;
     let config = db::manager().configuration(name)?;
     Ok(match config.source {
-        Source::Sqlite(options) if !is_memory(&options) => {
-            Storage::File(options.get_filename().to_path_buf())
-        }
+        Source::Sqlite(options) if !is_memory(&options) => Storage::File(options.filename),
         _ => Storage::Memory,
     })
 }
@@ -222,9 +219,10 @@ pub fn cache_path<M: crate::Sushi>() -> laravel::Result<PathBuf> {
 /// `sqlite::memory:` connections.
 const MEMORY_PREFIX: &str = "sushi-memory-";
 
-fn is_memory(options: &SqliteConnectOptions) -> bool {
-    let path = options.get_filename();
-    path.extension().is_none()
+fn is_memory(options: &SqliteOptions) -> bool {
+    let path = options.filename.as_path();
+    options.in_memory
+        && path.extension().is_none()
         && path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with(MEMORY_PREFIX))
@@ -309,7 +307,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 fn file_config(path: &Path) -> ConnectionConfig {
     ConnectionConfig::sqlite(
-        SqliteConnectOptions::new()
+        SqliteOptions::new()
             .filename(path)
             .journal_mode(SqliteJournalMode::Delete),
     )
@@ -346,14 +344,15 @@ async fn in_memory<M: crate::Sushi>(
         });
         // The name tells sushi's databases apart from the application's own `sqlite::memory:`
         // connections; nothing is written there.
-        let options = SqliteConnectOptions::new()
-            .filename(format!(
-                "{MEMORY_PREFIX}{}-{}-{}",
-                model_key::<M>(name),
-                std::process::id(),
-                DATABASES.fetch_add(1, Ordering::Relaxed)
-            ))
-            .in_memory(true);
+        // `SqliteOptions::in_memory` would rename it `:memory:`: set the fields instead.
+        let mut options = SqliteOptions::new();
+        options.filename = PathBuf::from(format!(
+            "{MEMORY_PREFIX}{}-{}-{}",
+            model_key::<M>(name),
+            std::process::id(),
+            DATABASES.fetch_add(1, Ordering::Relaxed)
+        ));
+        options.in_memory = true;
         let mut config = ConnectionConfig::sqlite(options).max_connections(1);
         config.idle_timeout = None;
         config.max_lifetime = None;
@@ -540,13 +539,13 @@ fn plan<M: crate::Sushi>(rows: &[Row]) -> Vec<Column> {
 }
 
 /// PHP's `migrate`: creates `M`'s table on `connection` and inserts its rows.
-async fn migrate<M: crate::Sushi>(connection: &AnyConnection) -> laravel::Result<()> {
+async fn migrate<M: crate::Sushi>(connection: &Connection) -> laravel::Result<()> {
     migrate_rows::<M>(connection, &M::get_rows().await?).await
 }
 
 /// Creates `M`'s table on `connection` and inserts `rows`.
 async fn migrate_rows<M: crate::Sushi>(
-    connection: &AnyConnection,
+    connection: &Connection,
     rows: &[Row],
 ) -> laravel::Result<()> {
     let columns = plan::<M>(rows);
