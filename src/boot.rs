@@ -487,43 +487,53 @@ enum Column {
 
 /// PHP's `createTable` and `createTableWithNoData`: the columns of `M`'s table, from its rows and
 /// its schema.
-fn plan<M: crate::Sushi>(rows: &[Row]) -> Vec<Column> {
+fn plan<M: crate::Sushi>(rows: &[Row]) -> (Vec<Column>, Vec<&str>) {
     let schema = M::get_schema();
     let key = M::META.key.name();
     let incrementing = matches!(<M::Key as ModelKey>::source(), KeySource::Database);
 
-    // Every column of the rows, in the order they first appear, then the schema's others.
-    let mut names: Vec<&str> = Vec::new();
+    // Keep insertion order independently of the index. A column is inserted
+    // even when all its values are null, but a schema-only column is omitted.
+    let mut inserted = Vec::new();
+    let mut positions = HashMap::new();
+    let mut types = Vec::new();
     for row in rows {
-        for (name, _) in row.columns() {
-            if !names.contains(&name) {
-                names.push(name);
+        for (index, (name, value)) in row.columns().enumerate() {
+            // Rows usually repeat the first row's layout. Only look up the name
+            // when a column is new, missing or out of order.
+            let position = if inserted.get(index) == Some(&name) {
+                index
+            } else {
+                *positions.entry(name).or_insert_with(|| {
+                    inserted.push(name);
+                    types.push(None);
+                    inserted.len() - 1
+                })
+            };
+            if types[position].is_none() {
+                types[position] = value.inferred_type();
             }
         }
     }
-    for (name, _) in schema.columns() {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
 
+    let declared: HashMap<_, _> = schema.columns().collect();
     let mut columns = Vec::new();
-    if incrementing && !names.contains(&key) {
+    if incrementing && !positions.contains_key(key) && !declared.contains_key(key) {
         columns.push(Column::Increments(key.to_owned()));
     }
-    for name in &names {
-        // The first value that isn't null decides the type.
-        let inferred = rows
-            .iter()
-            .filter_map(|row| row.get(name))
-            .find_map(Value::inferred_type);
-        let declared = schema.get(name);
-        if *name == key && inferred.or(declared) == Some(Type::Integer) {
+    let schema_only = schema
+        .columns()
+        .map(|(name, _)| name)
+        .filter(|name| !positions.contains_key(name));
+    for (index, name) in inserted.iter().copied().chain(schema_only).enumerate() {
+        let inferred = types.get(index).copied().flatten();
+        let declared = declared.get(name).copied();
+        if name == key && inferred.or(declared) == Some(Type::Integer) {
             columns.push(Column::Increments(key.to_owned()));
             continue;
         }
         columns.push(Column::Typed(
-            (*name).to_owned(),
+            name.to_owned(),
             declared.or(inferred).unwrap_or(Type::String),
         ));
     }
@@ -531,11 +541,11 @@ fn plan<M: crate::Sushi>(rows: &[Row]) -> Vec<Column> {
         .into_iter()
         .flatten()
     {
-        if !names.contains(&stamp.name) {
+        if !positions.contains_key(stamp.name) && !declared.contains_key(stamp.name) {
             columns.push(Column::Timestamp(stamp.name));
         }
     }
-    columns
+    (columns, inserted)
 }
 
 /// PHP's `migrate`: creates `M`'s table on `connection` and inserts its rows.
@@ -548,7 +558,7 @@ async fn migrate_rows<M: crate::Sushi>(
     connection: &Connection,
     rows: &[Row],
 ) -> laravel::Result<()> {
-    let columns = plan::<M>(rows);
+    let (columns, inserted) = plan::<M>(rows);
     connection
         .schema()
         .create(M::META.table, |table| {
@@ -570,20 +580,17 @@ async fn migrate_rows<M: crate::Sushi>(
         .await?;
 
     // Every row sets every column it may hold, so the rows of one insert agree.
-    let inserted: Vec<&str> = columns
-        .iter()
-        .filter_map(|column| match column {
-            Column::Increments(name) | Column::Typed(name, _) => Some(name.as_str()),
-            Column::Timestamp(_) => None,
-        })
-        .filter(|name| rows.iter().any(|row| row.has(name)))
-        .collect();
     for chunk in rows.chunks(M::sushi_insert_chunk_size().max(1)) {
         let values: Vec<Values> = chunk
             .iter()
             .map(|row| {
+                let mut cells = row.columns();
                 inserted.iter().fold(Values::new(), |values, name| {
-                    row.get(name).unwrap_or(&Value::Null).set_in(values, name)
+                    let value = match cells.next() {
+                        Some((column, value)) if column == *name => value,
+                        _ => row.get(name).unwrap_or(&Value::Null),
+                    };
+                    value.set_in(values, name)
                 })
             })
             .collect();
