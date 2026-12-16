@@ -279,3 +279,47 @@ async fn sushi_fails_outside_an_application() {
         );
     }
 }
+
+#[laravel::model::model(connection = "sushi.sparse_rows", table = "sparse_rows")]
+pub struct SparseRow {
+    pub id: i64,
+    pub label: String,
+    pub quantity: Option<i64>,
+    pub extra: Option<String>,
+    pub unused: Option<String>,
+}
+
+impl Sushi for SparseRow {
+    async fn get_rows() -> laravel::Result<Vec<laravel_sushi_rs::Row>> {
+        use laravel_sushi_rs::{Value, row};
+        Ok(vec![
+            row! { "label" => "first", "quantity" => Value::Null },
+            row! { "extra" => "late", "quantity" => 42, "label" => "second" },
+        ])
+    }
+
+    fn get_schema() -> laravel_sushi_rs::Schema {
+        laravel_sushi_rs::Schema::new().column("unused", laravel_sushi_rs::Type::String)
+    }
+}
+
+#[laravel::test(app = sqlite)]
+async fn sparse_rows_preserve_first_seen_order_and_infer_past_nulls() -> laravel::Result<()> {
+    laravel_sushi_rs::boot::<SparseRow>().await?;
+    let columns = laravel_sushi_rs::connection::<SparseRow>()?
+        .schema()
+        .columns("sparse_rows")
+        .await?;
+    assert_eq!(
+        columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["id", "label", "quantity", "extra", "unused"]
+    );
+    assert_eq!(columns[2].type_name.to_lowercase(), "integer");
+    let rows = SparseRow::query().order_by(SparseRow::id).get().await?;
+    assert_eq!(rows[0].quantity, None);
+    assert_eq!(rows[0].extra, None);
+    assert_eq!(rows[1].quantity, Some(42));
+    assert_eq!(rows[1].extra.as_deref(), Some("late"));
+    assert_eq!(rows[1].unused, None);
+    Ok(())
+}
