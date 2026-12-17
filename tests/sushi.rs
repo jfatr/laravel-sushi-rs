@@ -323,3 +323,77 @@ async fn sparse_rows_preserve_first_seen_order_and_infer_past_nulls() -> laravel
     assert_eq!(rows[1].unused, None);
     Ok(())
 }
+
+/// A sushi model keyed by a `Ulid`, whose rows give ULIDs in their canonical uppercase, with a
+/// column declared as a ULID and a key that isn't one.
+#[laravel::model::model(connection = "sushi.plans")]
+pub struct Plan {
+    pub id: laravel::str::Ulid,
+    pub owner_id: Option<String>,
+    pub name: String,
+}
+
+impl Sushi for Plan {
+    fn rows() -> Option<Vec<laravel_sushi_rs::Row>> {
+        Some(vec![
+            laravel_sushi_rs::row! {
+                "id" => "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "owner_id" => "01BX5ZZKBKACTAV9WEVGEMMVRZ",
+                "name" => "Upper",
+            },
+            laravel_sushi_rs::row! {
+                "id" => "01bx5zzkbkactav9wevgemmvrz",
+                "owner_id" => "not a ulid",
+                "name" => "Lower",
+            },
+        ])
+    }
+
+    fn get_schema() -> laravel_sushi_rs::Schema {
+        laravel_sushi_rs::Schema::new().column("owner_id", laravel_sushi_rs::Type::Ulid)
+    }
+}
+
+/// A sushi model keyed by a `Uuid`, whose row gives it in uppercase.
+#[laravel::model::model(connection = "sushi.tokens")]
+pub struct Token {
+    pub id: laravel::str::Uuid,
+    pub name: String,
+}
+
+impl Sushi for Token {
+    fn rows() -> Option<Vec<laravel_sushi_rs::Row>> {
+        Some(vec![laravel_sushi_rs::row! {
+            "id" => "67E55044-10B1-426F-9247-BB680E5FE0C8",
+            "name" => "Upper",
+        }])
+    }
+}
+
+// laravel-rust 0.4 binds a `Ulid` in lowercase, and SQLite compares text by case: a row's
+// uppercase ULID must be stored as the framework binds it, or `find` misses it.
+#[laravel::test(app = sqlite)]
+async fn ulid_and_uuid_keys_are_stored_as_the_framework_binds_them() -> laravel::Result<()> {
+    laravel_sushi_rs::boot::<Plan>().await?;
+    laravel_sushi_rs::boot::<Token>().await?;
+
+    let upper: laravel::str::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+    assert_eq!(Plan::find(upper).await?.unwrap().name, "Upper");
+    let lower: laravel::str::Ulid = "01BX5ZZKBKACTAV9WEVGEMMVRZ".parse()?;
+    assert_eq!(Plan::find(lower).await?.unwrap().name, "Lower");
+    let owned = Plan::query()
+        .filter(Plan::owner_id.eq(lower.to_string()))
+        .pluck(Plan::name)
+        .await?;
+    assert_eq!(owned, ["Upper"]);
+    // A value that isn't a ULID is stored as given.
+    let other = Plan::query()
+        .filter(Plan::owner_id.eq("not a ulid"))
+        .pluck(Plan::name)
+        .await?;
+    assert_eq!(other, ["Lower"]);
+
+    let token: laravel::str::Uuid = "67E55044-10B1-426F-9247-BB680E5FE0C8".parse()?;
+    assert_eq!(Token::find(token).await?.unwrap().name, "Upper");
+    Ok(())
+}

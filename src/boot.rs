@@ -548,6 +548,36 @@ fn plan<M: crate::Sushi>(rows: &[Row]) -> (Vec<Column>, Vec<&str>) {
     (columns, inserted)
 }
 
+/// Writes a row's string in the form the framework binds a column's values in, or `None` to keep
+/// it as given.
+type Canonical = fn(&str) -> Option<String>;
+
+/// How `column` of `M` is stored when a row gives it as a string, if the framework binds the
+/// column's values in a form of their own: a key that the application generates, as a `Uuid` or a
+/// `Ulid`, and a column the schema declares [`Type::Uuid`] or [`Type::Ulid`]. laravel-rust binds a
+/// `Ulid` in lowercase, so a row's `01ARZ3...` is stored as `01arz3...` for `find` and the
+/// relations to match it on SQLite, which compares text by case.
+fn canonical_form<M: crate::Sushi>(column: &str) -> Option<Canonical> {
+    if column == M::META.key.name()
+        && matches!(<M::Key as ModelKey>::source(), KeySource::Generated(_))
+    {
+        return Some(canonical::<M::Key>);
+    }
+    match M::get_schema().get(column)? {
+        Type::Uuid => Some(canonical::<laravel::str::Uuid>),
+        Type::Ulid => Some(canonical::<laravel::str::Ulid>),
+        _ => None,
+    }
+}
+
+/// `text` parsed as a `K` and written back as the framework binds it, or `None` when `text` isn't
+/// a `K`: such a value is stored as given, as PHP stores it.
+fn canonical<K: serde::de::DeserializeOwned + std::fmt::Display>(text: &str) -> Option<String> {
+    serde_json::from_value::<K>(serde_json::Value::String(text.to_owned()))
+        .ok()
+        .map(|key| key.to_string())
+}
+
 /// PHP's `migrate`: creates `M`'s table on `connection` and inserts its rows.
 async fn migrate<M: crate::Sushi>(connection: &Connection) -> laravel::Result<()> {
     migrate_rows::<M>(connection, &M::get_rows().await?).await
@@ -579,19 +609,32 @@ async fn migrate_rows<M: crate::Sushi>(
         })
         .await?;
 
+    let canonical: Vec<_> = inserted
+        .iter()
+        .map(|name| canonical_form::<M>(name))
+        .collect();
     // Every row sets every column it may hold, so the rows of one insert agree.
     for chunk in rows.chunks(M::sushi_insert_chunk_size().max(1)) {
         let values: Vec<Values> = chunk
             .iter()
             .map(|row| {
                 let mut cells = row.columns();
-                inserted.iter().fold(Values::new(), |values, name| {
-                    let value = match cells.next() {
-                        Some((column, value)) if column == *name => value,
-                        _ => row.get(name).unwrap_or(&Value::Null),
-                    };
-                    value.set_in(values, name)
-                })
+                inserted
+                    .iter()
+                    .zip(&canonical)
+                    .fold(Values::new(), |values, (name, canonical)| {
+                        let value = match cells.next() {
+                            Some((column, value)) if column == *name => value,
+                            _ => row.get(name).unwrap_or(&Value::Null),
+                        };
+                        match (value, canonical) {
+                            (Value::String(text), Some(canonical)) => match canonical(text) {
+                                Some(text) => Value::String(text).set_in(values, name),
+                                None => value.set_in(values, name),
+                            },
+                            _ => value.set_in(values, name),
+                        }
+                    })
             })
             .collect();
         connection.table(M::META.table).insert(values).await?;
