@@ -16,7 +16,8 @@ laravel-sushi-rs = "0.3"
 
 Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
 so it combines with any 0.4.x application. An application still on laravel-rust 0.3 uses
-`laravel-sushi-rs = "0.2"` (0.2.1 on crates.io). Sushi models always live in SQLite, so the crate enables
+`laravel-sushi-rs = "0.2"` (0.2.1 on crates.io). Cache files that 0.2 built are not reused: 0.3
+builds new ones under another name on first boot, and the old files can be deleted. Sushi models always live in SQLite, so the crate enables
 laravel-rust's `database-sqlite` feature itself; your regular models may stay on PostgreSQL, MySQL,
 MariaDB, or SQLite.
 
@@ -228,7 +229,7 @@ provider keeps the defaults, unless it registers `SushiConfig` itself (`config.s
 A model whose rows have no key gets an auto-incrementing integer key, numbered in row order. Rows
 with integer keys keep theirs, and the column auto-increments. A model with a `String`, `Uuid` or
 `Ulid` key keeps the keys of its rows (PHP's `$incrementing = false` and `$keyType`). A `Uuid` or
-`Ulid` key is stored as laravel-rust binds it, in lowercase, so a row may give
+`Ulid` key, or a `Newtype` over one, is stored as laravel-rust binds it, in lowercase, so a row may give
 `"01ARZ3NDEKTSV4RRFFQ69G5FAV"` and `find` still matches it on SQLite, which compares text by case.
 Declare a column `Type::Uuid` or `Type::Ulid` in the schema, such as a key of a regular model, to
 store its values the same way. A value that isn't a UUID or a ULID is stored as given.

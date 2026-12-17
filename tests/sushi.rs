@@ -354,18 +354,60 @@ impl Sushi for Plan {
     }
 }
 
-/// A sushi model keyed by a `Uuid`, whose row gives it in uppercase.
+/// A sushi model keyed by a `Uuid`, whose rows give UUIDs in uppercase, with a column declared as
+/// a UUID.
 #[laravel::model::model(connection = "sushi.tokens")]
 pub struct Token {
     pub id: laravel::str::Uuid,
+    pub issuer_id: Option<String>,
     pub name: String,
 }
 
 impl Sushi for Token {
     fn rows() -> Option<Vec<laravel_sushi_rs::Row>> {
+        Some(vec![
+            laravel_sushi_rs::row! {
+                "id" => "67E55044-10B1-426F-9247-BB680E5FE0C8",
+                "issuer_id" => "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+                "name" => "Upper",
+            },
+            laravel_sushi_rs::row! {
+                "id" => "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+                "issuer_id" => "not a uuid",
+                "name" => "Lower",
+            },
+        ])
+    }
+
+    fn get_schema() -> laravel_sushi_rs::Schema {
+        laravel_sushi_rs::Schema::new().column("issuer_id", laravel_sushi_rs::Type::Uuid)
+    }
+}
+
+/// A key wrapping a `Ulid`, which binds as the `Ulid` it wraps but displays otherwise.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, laravel::Newtype,
+)]
+pub struct PlanKey(laravel::str::Ulid);
+
+impl std::fmt::Display for PlanKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "plan_{}", self.0)
+    }
+}
+
+/// A sushi model keyed by a `Newtype` over a `Ulid`, whose row gives the key in uppercase.
+#[laravel::model::model(connection = "sushi.wrapped_plans")]
+pub struct WrappedPlan {
+    pub id: PlanKey,
+    pub name: String,
+}
+
+impl Sushi for WrappedPlan {
+    fn rows() -> Option<Vec<laravel_sushi_rs::Row>> {
         Some(vec![laravel_sushi_rs::row! {
-            "id" => "67E55044-10B1-426F-9247-BB680E5FE0C8",
-            "name" => "Upper",
+            "id" => "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "name" => "Wrapped",
         }])
     }
 }
@@ -395,5 +437,21 @@ async fn ulid_and_uuid_keys_are_stored_as_the_framework_binds_them() -> laravel:
 
     let token: laravel::str::Uuid = "67E55044-10B1-426F-9247-BB680E5FE0C8".parse()?;
     assert_eq!(Token::find(token).await?.unwrap().name, "Upper");
+    let issuer: laravel::str::Uuid = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11".parse()?;
+    let by_issuer = Token::query()
+        .filter(Token::issuer_id.eq(issuer.to_string()))
+        .pluck(Token::name)
+        .await?;
+    assert_eq!(by_issuer, ["Upper"]);
+    let other = Token::query()
+        .filter(Token::issuer_id.eq("not a uuid"))
+        .pluck(Token::name)
+        .await?;
+    assert_eq!(other, ["Lower"]);
+
+    // A `Newtype` key is stored as the value it wraps binds, not as it displays.
+    laravel_sushi_rs::boot::<WrappedPlan>().await?;
+    let wrapped = PlanKey(upper);
+    assert_eq!(WrappedPlan::find(wrapped).await?.unwrap().name, "Wrapped");
     Ok(())
 }
