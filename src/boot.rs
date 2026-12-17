@@ -12,7 +12,7 @@ use laravel::db::{self, Connection, DatabaseManager, Values};
 use laravel::model::{KeySource, Model, ModelKey};
 
 use crate::provider::{Settings, application};
-use crate::schema::Type;
+use crate::schema::{Schema, Type};
 use crate::{Row, Value};
 
 /// Where a sushi model's database lives.
@@ -228,12 +228,28 @@ fn is_memory(options: &SqliteOptions) -> bool {
             .is_some_and(|name| name.to_string_lossy().starts_with(MEMORY_PREFIX))
 }
 
-/// The FNV-1a hash of the connection's exact name and of the model's path and table, which names
-/// the model's databases. A compiler release that spells the path differently only renames the
-/// cache file, which its rebuild invalidates anyway. It's written here rather than taken from std, whose `DefaultHasher` may change
-/// between Rust releases: a rebuild must find the same file.
+/// The format of the rows sushi stores. Change it whenever the stored form of a row changes: the
+/// model's key, and so its cache file's name, changes with it, and a cache built in an earlier
+/// format is rebuilt instead of reused. Format 2 stores `Uuid` and `Ulid` values as laravel-rust
+/// 0.4 binds them (see `canonical_form`); format 1, of laravel-sushi-rs 0.2, stored them as given.
+const CACHE_FORMAT: &str = "2";
+
+/// The hash of the connection's exact name, of the model's path and table, and of
+/// [`CACHE_FORMAT`], which names the model's databases. A compiler release that spells the path
+/// differently only renames the cache file, which its rebuild invalidates anyway.
 fn model_key<M: crate::Sushi>(name: &str) -> String {
-    let hash = [name, std::any::type_name::<M>(), M::META.table]
+    fnv(&[
+        name,
+        std::any::type_name::<M>(),
+        M::META.table,
+        CACHE_FORMAT,
+    ])
+}
+
+/// The FNV-1a hash of `parts`, joined by NUL. It's written here rather than taken from std, whose
+/// `DefaultHasher` may change between Rust releases: a rebuild must find the same file.
+fn fnv(parts: &[&str]) -> String {
+    let hash = parts
         .join("\0")
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -548,6 +564,37 @@ fn plan<M: crate::Sushi>(rows: &[Row]) -> (Vec<Column>, Vec<&str>) {
     (columns, inserted)
 }
 
+/// Sets a column of a row to the value a row's string parses to, or gives the values back when the
+/// string doesn't parse.
+type Bind = fn(Values, &str, &str) -> Result<Values, Values>;
+
+/// How `column` of `M` is stored when a row gives it as a string, if the framework binds the
+/// column's values in a form of their own: a key that the application generates, as a `Uuid` or a
+/// `Ulid` or a `Newtype` over one, and a column `schema` declares [`Type::Uuid`] or [`Type::Ulid`].
+/// laravel-rust binds a `Ulid` in lowercase, so a row's `01ARZ3...` is stored as `01arz3...` for
+/// `find` and the relations to match it on SQLite, which compares text by case.
+fn canonical_form<M: crate::Sushi>(column: &str, schema: &Schema) -> Option<Bind> {
+    if column == M::META.key.name()
+        && matches!(<M::Key as ModelKey>::source(), KeySource::Generated(_))
+    {
+        return Some(bind_as::<M::Key>);
+    }
+    match schema.get(column)? {
+        Type::Uuid => Some(bind_as::<laravel::str::Uuid>),
+        Type::Ulid => Some(bind_as::<laravel::str::Ulid>),
+        _ => None,
+    }
+}
+
+/// Sets `column` to `text` parsed as a `K`, bound as the framework binds a `K`, or gives `values`
+/// back when `text` isn't a `K`: such a value is stored as given, as PHP stores it.
+fn bind_as<K: ModelKey>(values: Values, column: &str, text: &str) -> Result<Values, Values> {
+    match serde_json::from_value::<K>(serde_json::Value::String(text.to_owned())) {
+        Ok(key) => Ok(values.set(column, key)),
+        Err(_) => Err(values),
+    }
+}
+
 /// PHP's `migrate`: creates `M`'s table on `connection` and inserts its rows.
 async fn migrate<M: crate::Sushi>(connection: &Connection) -> laravel::Result<()> {
     migrate_rows::<M>(connection, &M::get_rows().await?).await
@@ -579,19 +626,31 @@ async fn migrate_rows<M: crate::Sushi>(
         })
         .await?;
 
+    let schema = M::get_schema();
+    let canonical: Vec<_> = inserted
+        .iter()
+        .map(|name| canonical_form::<M>(name, &schema))
+        .collect();
     // Every row sets every column it may hold, so the rows of one insert agree.
     for chunk in rows.chunks(M::sushi_insert_chunk_size().max(1)) {
         let values: Vec<Values> = chunk
             .iter()
             .map(|row| {
                 let mut cells = row.columns();
-                inserted.iter().fold(Values::new(), |values, name| {
-                    let value = match cells.next() {
-                        Some((column, value)) if column == *name => value,
-                        _ => row.get(name).unwrap_or(&Value::Null),
-                    };
-                    value.set_in(values, name)
-                })
+                inserted
+                    .iter()
+                    .zip(&canonical)
+                    .fold(Values::new(), |values, (name, canonical)| {
+                        let value = match cells.next() {
+                            Some((column, value)) if column == *name => value,
+                            _ => row.get(name).unwrap_or(&Value::Null),
+                        };
+                        match (value, canonical) {
+                            (Value::String(text), Some(bind)) => bind(values, name, text)
+                                .unwrap_or_else(|values| value.set_in(values, name)),
+                            _ => value.set_in(values, name),
+                        }
+                    })
             })
             .collect();
         connection.table(M::META.table).insert(values).await?;

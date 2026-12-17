@@ -302,3 +302,57 @@ async fn concurrent_builds_of_one_cache_file_both_succeed() -> laravel::Result<(
     assert_eq!(Foo::query().count().await?, 3);
     Ok(())
 }
+
+// A cached model's file is one SQLite database behind a pool of connections. laravel-rust 0.4 opens
+// its transactions with `BEGIN IMMEDIATE`, so two tasks that read and then write the model take
+// turns instead of one failing to upgrade its read lock.
+#[laravel::test(app = sqlite)]
+async fn concurrent_write_transactions_on_a_cached_model_take_turns() -> laravel::Result<()> {
+    cached_file(laravel_sushi_rs::storage::<Foo>()?);
+    let connection = laravel_sushi_rs::connection::<Foo>()?;
+    let write = |bob: &'static str| {
+        let connection = connection.clone();
+        async move {
+            connection
+                .transaction(async |_| {
+                    let before = Foo::query().count().await?;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    connection
+                        .table("foos")
+                        .insert(db::Values::new().set("foo", "new").set("bob", bob))
+                        .await?;
+                    Ok::<_, laravel::Error>(before)
+                })
+                .await
+        }
+    };
+    let (first, second) = tokio::join!(write("first"), write("second"));
+    let mut counts = [first?, second?];
+    counts.sort_unstable();
+    assert_eq!(counts, [3, 4]);
+    assert_eq!(Foo::query().count().await?, 5);
+    Ok(())
+}
+
+// laravel-sushi-rs 0.2 stored ULIDs and UUIDs as given and named a cache after the FNV-1a hash of
+// the connection, the model's path and its table. A cache of that format must not be reused once
+// rows are stored as laravel-rust 0.4 binds them, so the format renames the cache file.
+#[laravel::test(app = sqlite)]
+async fn caches_of_an_earlier_format_are_not_reused() -> laravel::Result<()> {
+    let cache = laravel_sushi_rs::cache_path::<Foo>()?;
+    let hash = ["sushi.foos", std::any::type_name::<Foo>(), "foos"]
+        .join("\0")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let format_1 = cache
+        .parent()
+        .unwrap()
+        .join(format!("sushi-sushi-foos-{hash:016x}.sqlite"));
+    let name = cache.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("sushi-sushi-foos-"), "{name}");
+    assert_ne!(cache, format_1);
+    assert_eq!(cached_file(laravel_sushi_rs::storage::<Foo>()?), cache);
+    Ok(())
+}

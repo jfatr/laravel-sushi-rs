@@ -33,8 +33,10 @@ pub enum Type {
     Time,
     /// `json`.
     Json,
-    /// `uuid`.
+    /// `uuid`. A row's UUID is stored in lowercase, as laravel-rust binds a `Uuid`.
     Uuid,
+    /// `ulid`. A row's ULID is stored in lowercase, as laravel-rust binds a `Ulid`.
+    Ulid,
 }
 
 impl Type {
@@ -55,6 +57,7 @@ impl Type {
             Self::Time => table.time(name),
             Self::Json => table.json(name),
             Self::Uuid => table.uuid(name),
+            Self::Ulid => table.ulid(name),
         }
     }
 }

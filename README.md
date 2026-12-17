@@ -10,12 +10,14 @@ inserts them. Every query, relation, and pagination method then works on the mod
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3", features = ["database-postgres"] }
-laravel-sushi-rs = "0.2"
+laravel = { package = "laravel-rust", version = "0.4", features = ["database-postgres"] }
+laravel-sushi-rs = "0.3"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.3.x application. Sushi models always live in SQLite, so the crate enables
+Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.4.x application. An application still on laravel-rust 0.3 uses
+`laravel-sushi-rs = "0.2"` (0.2.1 on crates.io). Cache files that 0.2 built are not reused: 0.3
+builds new ones under another name on first boot, and the old files can be deleted. Sushi models always live in SQLite, so the crate enables
 laravel-rust's `database-sqlite` feature itself; your regular models may stay on PostgreSQL, MySQL,
 MariaDB, or SQLite.
 
@@ -226,7 +228,11 @@ provider keeps the defaults, unless it registers `SushiConfig` itself (`config.s
 
 A model whose rows have no key gets an auto-incrementing integer key, numbered in row order. Rows
 with integer keys keep theirs, and the column auto-increments. A model with a `String`, `Uuid` or
-`Ulid` key keeps the keys of its rows as they are (PHP's `$incrementing = false` and `$keyType`).
+`Ulid` key keeps the keys of its rows (PHP's `$incrementing = false` and `$keyType`). A `Uuid` or
+`Ulid` key, or a `Newtype` over one, is stored as laravel-rust binds it, in lowercase, so a row may give
+`"01ARZ3NDEKTSV4RRFFQ69G5FAV"` and `find` still matches it on SQLite, which compares text by case.
+Declare a column `Type::Uuid` or `Type::Ulid` in the schema, such as a key of a regular model, to
+store its values the same way. A value that isn't a UUID or a ULID is stored as given.
 
 `sushi_insert_chunk_size`, PHP's `$sushiInsertChunkSize`, sets how many rows each insert carries (100
 by default); lower it if an insert hits SQLite's limit of bound variables.
@@ -282,9 +288,10 @@ builder.
 | Null first value | `string` column | the type of the next non-null value, or `string` |
 | Timestamps | only with an explicit `$timestamps` | when the model has `created_at` / `updated_at` fields |
 | String keys | `$incrementing = false`, `$keyType = 'string'` | a `String`, `Uuid` or `Ulid` key |
+| UUID and ULID values | stored as given | `Uuid` / `Ulid` keys and `Type::Uuid` / `Type::Ulid` columns stored in lowercase, as laravel-rust binds them |
 | Writes to a sushi model | go to its SQLite database | the same |
 
-### What laravel-rust 0.3 lacks for a full port
+### What laravel-rust 0.4 lacks for a full port
 
 - **A hook when a model's connection is first resolved** (Eloquent's `bootSushi` /
   `resolveConnection`). Without it, a sushi model can't build its database on first use; the
