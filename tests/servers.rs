@@ -1,5 +1,5 @@
 //! Sushi models next to regular models on PostgreSQL and MySQL: the relations between the two
-//! cross from the server to SQLite and back. These tests need a server, so they're ignored by
+//! cross from the server to SQLite and back, also when the server's connection drops. These tests need a server, so they're ignored by
 //! default. Point a variable at an empty database and run them one at a time:
 //!
 //! ```sh
@@ -20,9 +20,9 @@
 mod common;
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-use common::relations;
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 use common::*;
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+use common::{lost_connection, relations};
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 async fn every_relation() -> laravel::Result<()> {
@@ -59,4 +59,18 @@ async fn mysql_relations() -> laravel::Result<()> {
         laravel::db::Driver::MySql
     );
     every_relation().await
+}
+
+#[cfg(feature = "database-postgres")]
+#[laravel::test(app = lost_connection::unrefreshed)]
+#[ignore = "needs a PostgreSQL server in DATABASE_URL_PGSQL"]
+async fn pgsql_relations_survive_a_lost_connection() -> laravel::Result<()> {
+    lost_connection::relations_survive(&server_url("DATABASE_URL_PGSQL")).await
+}
+
+#[cfg(feature = "database-mysql")]
+#[laravel::test(app = lost_connection::unrefreshed)]
+#[ignore = "needs a MySQL server in DATABASE_URL_MYSQL"]
+async fn mysql_relations_survive_a_lost_connection() -> laravel::Result<()> {
+    lost_connection::relations_survive(&server_url("DATABASE_URL_MYSQL")).await
 }

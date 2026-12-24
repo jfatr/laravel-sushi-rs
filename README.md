@@ -10,16 +10,16 @@ inserts them. Every query, relation, and pagination method then works on the mod
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", features = ["database-postgres"] }
-laravel-sushi-rs = "0.3"
+laravel = { package = "laravel-rust", version = "0.5", features = ["database-postgres"] }
+laravel-sushi-rs = "0.4"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.4.x application. An application still on laravel-rust 0.3 uses
-`laravel-sushi-rs = "0.2"` (0.2.1 on crates.io). Cache files that 0.2 built are not reused: 0.3
-builds new ones under another name on first boot, and the old files can be deleted. Sushi models always live in SQLite, so the crate enables
-laravel-rust's `database-sqlite` feature itself; your regular models may stay on PostgreSQL, MySQL,
-MariaDB, or SQLite.
+Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.5.x application. An application still on laravel-rust 0.4 uses
+`laravel-sushi-rs = "0.3"`, and one on 0.3 uses `"0.2"`. Cache files that 0.3 built are reused when
+they're up to date; those of 0.2 are not, and can be deleted. Sushi models always live in SQLite, so
+the crate enables laravel-rust's `database-sqlite` feature itself; your regular models may stay on
+PostgreSQL, MySQL, MariaDB, or SQLite.
 
 ## Example
 
@@ -241,11 +241,10 @@ by default); lower it if an insert hits SQLite's limit of bound variables.
 
 Booting a model registers its connection with `DatabaseManager::add_connection`, on one of:
 
-- an in-memory database, with a single connection that the pool never closes. The rows are read
-  first, so rows that fail to load register nothing. The table is then dropped, created and filled
-  in one transaction: a query from another task waits for it and sees the old rows or the new ones,
-  and a failure rolls back to the old rows (the framework gives every pool an in-memory database of
-  its own, so it can't be built apart and handed over);
+- an in-memory database, with a single connection that the pool never closes for its age. The
+  database is built apart first, so rows that fail to load or to insert register nothing and a
+  refresh that fails keeps the old rows. The registered connection then creates and fills the table
+  each time it opens (see [Lost connections](#lost-connections));
 - the cache file, when it's at least as new as the reference path;
 - a new cache file, built next to the cache under a name of its own and moved over it once complete,
   with the reference path's modification time, so a concurrent boot never reads it half-built. A
@@ -255,6 +254,19 @@ Building creates the table with the schema builder, from the model's key, the co
 the order they first appear, the schema's other columns, the model's `created_at` and `updated_at`
 when the rows lack them, and `after_migrate`; then inserts the rows in chunks with the query
 builder.
+
+### Lost connections
+
+laravel-rust 0.5 pings a connection that was idle for over a second, and a query abandoned during the
+ping, as when a client drops its request, closes the connection. `Connection::disconnect` closes it
+too. An in-memory SQLite database is destroyed with its connection, so sushi has the next one create
+the table again with the rows the model booted with, without calling `get_rows`. What the application
+wrote to an in-memory sushi model since is lost; a cached model keeps it in its file.
+
+laravel-rust 0.5 also repeats a query once when its connection drops while it runs. That never
+happens to a sushi model's own queries, whose database is in the process. It does to the regular side
+of a relation, on PostgreSQL or MySQL: a read returns the same rows, but a write whose reply was lost
+can be applied twice, so use `db::transaction` for a write that must not repeat.
 
 ## Compared with sushi (PHP)
 
@@ -291,7 +303,7 @@ builder.
 | UUID and ULID values | stored as given | `Uuid` / `Ulid` keys and `Type::Uuid` / `Type::Ulid` columns stored in lowercase, as laravel-rust binds them |
 | Writes to a sushi model | go to its SQLite database | the same |
 
-### What laravel-rust 0.4 lacks for a full port
+### What laravel-rust 0.5 lacks for a full port
 
 - **A hook when a model's connection is first resolved** (Eloquent's `bootSushi` /
   `resolveConnection`). Without it, a sushi model can't build its database on first use; the
@@ -305,8 +317,9 @@ builder.
 
 `scripts/check` runs every check a change must pass: formatting, clippy with `-D warnings`, the unit
 and integration tests (in-memory SQLite), doctests, docs, and `cargo publish --dry-run`. The
-relations with regular models on PostgreSQL and MySQL run when `DATABASE_URL_PGSQL` and
-`DATABASE_URL_MYSQL` point at empty databases:
+relations with regular models on PostgreSQL and MySQL, also when the server's connection drops, run
+when `DATABASE_URL_PGSQL` and `DATABASE_URL_MYSQL` point at empty databases that the tests may drop
+tables in:
 
 ```sh
 DATABASE_URL_PGSQL=postgres://root@127.0.0.1:5433/rs_sushi \

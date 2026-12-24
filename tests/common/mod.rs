@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod lost_connection;
 pub mod relations;
 
 use std::path::PathBuf;
@@ -309,7 +310,7 @@ pub struct Dish {
 
 db::migrations!(pub fn migrations = "tests/migrations");
 
-async fn seed() -> laravel::Result<()> {
+pub async fn seed() -> laravel::Result<()> {
     // Explicit keys, because a server's sequences keep counting across refreshed tests.
     for (id, kind) in [(1_i64, "California"), (2, "Philadelphia")] {
         db::table("makis")
@@ -394,10 +395,14 @@ pub fn sqlite() -> Application {
     configure("sqlite::memory:").create()
 }
 
+/// The server that the environment variable `variable` points at.
+pub fn server_url(variable: &str) -> String {
+    std::env::var(variable).unwrap_or_else(|_| panic!("set {variable} to run this test"))
+}
+
 /// The application on the server that the environment variable `variable` points at.
 pub fn server(variable: &str) -> Application {
-    let url = std::env::var(variable).unwrap_or_else(|_| panic!("set {variable} to run this test"));
-    configure(&url).create()
+    configure(&server_url(variable)).create()
 }
 
 pub fn pgsql() -> Application {

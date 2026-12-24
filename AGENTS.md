@@ -20,7 +20,7 @@ the framework itself. Review every change against these rules.
 
 ## laravel-rust
 
-7. Depend on `laravel-rust` with a caret requirement (`version = "0.4"`), never an exact pin (`=0.4.x`):
+7. Depend on `laravel-rust` with a caret requirement (`version = "0.5"`), never an exact pin (`=0.5.x`):
    an exact pin cannot be combined with applications on a newer patch.
 8. Use the framework's public facade (`laravel::…`), never `laravel-rust-database` directly and never a
    `#[doc(hidden)]` item (`__name`).
@@ -35,6 +35,8 @@ the framework itself. Review every change against these rules.
 
 11. Behaviour follows the PHP package unless the README's comparison table says otherwise.
 12. A cache file is never read half-built: it's built apart and moved over the cache once complete.
+    An in-memory database is destroyed with its connection, so the registered connection fills each
+    one it opens; never register one that would come back empty.
 
 ## Tests and docs
 
