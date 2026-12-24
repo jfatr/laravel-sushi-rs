@@ -180,6 +180,30 @@ async fn timestamps_are_added_when_the_model_has_them() -> laravel::Result<()> {
     Ok(())
 }
 
+// laravel-rust 0.5 keeps an `updated_at` given to `update!`, even the one the model already holds.
+#[laravel::test(app = sqlite)]
+async fn an_explicit_updated_at_is_kept() -> laravel::Result<()> {
+    let explicit = Some(common::new_year_2020());
+    let mut row = laravel::model::create!(Stamped {
+        name: "old",
+        updated_at: explicit
+    })
+    .await?;
+    assert_eq!(row.updated_at, explicit);
+
+    laravel::model::update!(row {
+        name: "new",
+        updated_at: explicit
+    })
+    .await?;
+    let stored = Stamped::find_or_fail(row.id).await?;
+    assert_eq!((stored.name.as_str(), stored.updated_at), ("new", explicit));
+
+    laravel::model::update!(row { name: "newer" }).await?;
+    assert_ne!(Stamped::find_or_fail(row.id).await?.updated_at, explicit);
+    Ok(())
+}
+
 #[laravel::test(app = sqlite)]
 async fn rows_are_inserted_in_chunks() -> laravel::Result<()> {
     let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

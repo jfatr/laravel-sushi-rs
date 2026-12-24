@@ -1,6 +1,6 @@
 [package]
 name = "laravel-sushi-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -21,16 +21,16 @@ database-postgres = ["laravel/database-postgres"]
 database-mysql = ["laravel/database-mysql"]
 
 [dependencies]
-# Caret requirement on purpose: an exact pin (`=0.4.x`) can't be combined with applications on
-# another 0.4 patch release.
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["database-sqlite"] }
+# Caret requirement on purpose: an exact pin (`=0.5.x`) can't be combined with applications on
+# another 0.5 patch release.
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database-sqlite"] }
 serde = "1"
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

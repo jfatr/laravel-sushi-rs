@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use laravel::config::database::{ConnectionConfig, Source, SqliteJournalMode, SqliteOptions};
-use laravel::db::{self, Connection, DatabaseManager, Values};
+use laravel::db::{self, AssertSqlSafe, Connection, DatabaseManager, Values};
 use laravel::model::{KeySource, Model, ModelKey};
 
 use crate::provider::{Settings, application};
@@ -329,88 +329,112 @@ fn file_config(path: &Path) -> ConnectionConfig {
     )
 }
 
-/// Builds `M`'s database in memory, on the connection `name`.
+/// Builds `M`'s database in memory and registers it as the connection `name`.
 ///
-/// The framework gives every pool an in-memory database of its own, so the database can't be
-/// built apart and handed over. Instead, the rows are read first, and a failure there registers
-/// nothing. Then a refresh reuses the model's registered database, and a first boot registers a
-/// new one, with a single connection that the pool never closes. The table is dropped, created and
-/// filled in one transaction: only this task joins it, and other tasks wait for the one
-/// connection, so they see the old rows or the new ones. A failure, or a dropped future, rolls
-/// back to the old rows, or puts back the connection registered before the new database.
+/// An in-memory database lives as long as its one physical connection, and the framework replaces
+/// a connection in cases sushi can't prevent: a query whose future is dropped while the pool pings
+/// the idle connection takes it down, and so does [`Connection::disconnect`]. The replacement
+/// would be an empty database, so the registered connection fills every physical connection it
+/// opens with the table and its rows, from the script [`dump`] writes.
+///
+/// The database is built once on a connection of its own to write that script. Rows that fail to
+/// load or to insert, or a dropped future, register nothing and keep the previous database. After
+/// a refresh, a query already running finishes on the old rows, and the next one sees the new ones.
 async fn in_memory<M: crate::Sushi>(
     manager: &DatabaseManager,
     name: &str,
 ) -> laravel::Result<Storage> {
     static DATABASES: AtomicU64 = AtomicU64::new(0);
-    let rows = M::get_rows().await?;
 
-    // `owner` already checked that a sushi database registered under `name` is `M`'s.
-    let registered = matches!(
-        manager.configuration(name).map(|config| config.source),
-        Ok(Source::Sqlite(options)) if is_memory(&options)
-    );
-    let mut registration = None;
-    if !registered {
-        registration = Some(Registration {
-            manager,
-            name,
-            previous: manager.configuration(name).ok(),
-            built: false,
-        });
-        // The name tells sushi's databases apart from the application's own `sqlite::memory:`
-        // connections; nothing is written there.
-        // `SqliteOptions::in_memory` would rename it `:memory:`: set the fields instead.
-        let mut options = SqliteOptions::new();
-        options.filename = PathBuf::from(format!(
-            "{MEMORY_PREFIX}{}-{}-{}",
-            model_key::<M>(name),
-            std::process::id(),
-            DATABASES.fetch_add(1, Ordering::Relaxed)
-        ));
-        options.in_memory = true;
-        let mut config = ConnectionConfig::sqlite(options).max_connections(1);
-        config.idle_timeout = None;
-        config.max_lifetime = None;
-        manager.add_connection(name, config);
-    }
+    // The name tells sushi's databases apart from the application's own `sqlite::memory:`
+    // connections; nothing is written there.
+    // `SqliteOptions::in_memory` would rename it `:memory:`: set the fields instead.
+    let mut options = SqliteOptions::new();
+    options.filename = PathBuf::from(format!(
+        "{MEMORY_PREFIX}{}-{}-{}",
+        model_key::<M>(name),
+        std::process::id(),
+        DATABASES.fetch_add(1, Ordering::Relaxed)
+    ));
+    options.in_memory = true;
+    // One connection that the pool never closes for its age, so the model's writes stay.
+    let mut config = ConnectionConfig::sqlite(options).max_connections(1);
+    config.idle_timeout = None;
+    config.max_lifetime = None;
 
-    let built = async {
-        let connection = manager.connection(name)?;
-        connection
-            .transaction(async |_| {
-                // Queries through the connection join the transaction while this task runs it.
-                connection.schema().drop_if_exists(M::META.table).await?;
-                migrate_rows::<M>(&connection, &rows).await
-            })
-            .await
+    let building = manager.connect(config.clone())?;
+    let script = async {
+        migrate::<M>(&building).await?;
+        dump(&building, M::META.table).await
     }
     .await;
-    if let (Ok(()), Some(registration)) = (&built, registration.as_mut()) {
-        registration.built = true;
-    }
-    built.map(|()| Storage::Memory)
+    building.close().await;
+
+    manager.add_connection(name, config.initialize(AssertSqlSafe(script?)));
+    Ok(Storage::Memory)
 }
 
-/// A database `in_memory` registered and hasn't built yet. Dropping it, when the build fails or
-/// its future is dropped, puts back the connection registered before, or unregisters the name.
-struct Registration<'a> {
-    manager: &'a DatabaseManager,
-    name: &'a str,
-    previous: Option<ConnectionConfig>,
-    built: bool,
+/// The SQL that creates `table` as it is in the database of `connection`, with its indexes and its
+/// rows. SQLite wrote the definitions and writes the literals, so the copy holds the same values.
+async fn dump(connection: &Connection, table: &str) -> laravel::Result<String> {
+    let mut script = String::new();
+    let definitions = connection
+        .query("select sql from sqlite_master where sql is not null and name <> 'sqlite_sequence' order by rowid")
+        .select()
+        .await?;
+    for definition in &definitions {
+        script.push_str(&definition.try_get::<String>(0)?);
+        script.push_str(";\n");
+    }
+
+    // `pragma_table_info` leaves out generated columns, which can't be inserted.
+    let columns = connection
+        .query("select name from pragma_table_info(?) order by cid")
+        .bind(table)
+        .select()
+        .await?
+        .iter()
+        .map(|column| Ok(identifier(&column.try_get::<String>(0)?)))
+        .collect::<laravel::Result<Vec<_>>>()?;
+    // `quote` stops at a NUL character, so a text that holds one is written from its bytes.
+    let literals: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "case when typeof({column}) = 'text' and instr({column}, char(0)) > 0 \
+                 then 'cast(x''' || hex({column}) || ''' as text)' else quote({column}) end"
+            )
+        })
+        .collect();
+    let table = identifier(table);
+    let rows = connection
+        .query(AssertSqlSafe(format!(
+            "select {} from {table} order by rowid",
+            literals.join(", ")
+        )))
+        .select()
+        .await?;
+    let columns = columns.join(", ");
+    for row in &rows {
+        let values = (0..row.len())
+            .map(|index| row.try_get::<String>(index))
+            .collect::<laravel::Result<Vec<_>>>()?;
+        script.extend([
+            "insert into ",
+            &table,
+            " (",
+            &columns,
+            ") values (",
+            &values.join(", "),
+            ");\n",
+        ]);
+    }
+    Ok(script)
 }
 
-impl Drop for Registration<'_> {
-    fn drop(&mut self) {
-        if self.built {
-            return;
-        }
-        match self.previous.take() {
-            Some(previous) => self.manager.add_connection(self.name, previous),
-            None => self.manager.remove_connection(self.name),
-        }
-    }
+/// `name` quoted as an SQLite identifier.
+fn identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Builds the cache file at `cache`. Returns `false` when the directory isn't writable.
@@ -597,15 +621,8 @@ fn bind_as<K: ModelKey>(values: Values, column: &str, text: &str) -> Result<Valu
 
 /// PHP's `migrate`: creates `M`'s table on `connection` and inserts its rows.
 async fn migrate<M: crate::Sushi>(connection: &Connection) -> laravel::Result<()> {
-    migrate_rows::<M>(connection, &M::get_rows().await?).await
-}
-
-/// Creates `M`'s table on `connection` and inserts `rows`.
-async fn migrate_rows<M: crate::Sushi>(
-    connection: &Connection,
-    rows: &[Row],
-) -> laravel::Result<()> {
-    let (columns, inserted) = plan::<M>(rows);
+    let rows = M::get_rows().await?;
+    let (columns, inserted) = plan::<M>(&rows);
     connection
         .schema()
         .create(M::META.table, |table| {
