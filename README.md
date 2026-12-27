@@ -10,12 +10,14 @@ inserts them. Every query, relation, and pagination method then works on the mod
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.5", features = ["database-postgres"] }
-laravel-sushi-rs = "0.4"
+laravel = { package = "laravel-rust", version = "0.7", features = ["database-postgres"] }
+laravel-sushi-rs = "0.5"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.5.x application. An application still on laravel-rust 0.4 uses
+For Laravel Rust 0.5 applications, keep `laravel-sushi-rs` on the 0.4.x series.
+
+Requires Rust 1.99 and laravel-rust 0.7. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.7.x application. An application still on laravel-rust 0.4 uses
 `laravel-sushi-rs = "0.3"`, and one on 0.3 uses `"0.2"`. Cache files that 0.3 built are reused when
 they're up to date; those of 0.2 are not, and can be deleted. Sushi models always live in SQLite, so
 the crate enables laravel-rust's `database-sqlite` feature itself; your regular models may stay on
